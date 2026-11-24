@@ -30,7 +30,7 @@ from procon import (
     gravity_for_pitch,
     gyro_raw_for_rate,
 )
-from safety import MutationSource
+from safety import MutationSource, SclcGate, is_sclc_client
 
 PROTOCOL_VERSION = 1
 DEFAULT_PORT = 47800
@@ -164,8 +164,12 @@ def has_active_input(pad: Any) -> bool:
     return False
 
 
-def execute(pad: Any, op: str, args: Json, report_wait: float = REPORT_WAIT_S) -> Json:
+def execute(pad: Any, op: str, args: Json, report_wait: float = REPORT_WAIT_S,
+            interrupt: Optional[threading.Event] = None) -> Json:
     """Run one validated op. Caller holds pad.command_lock.
+
+    `interrupt` ends tap holds and pitch rotations early (SCLC STOP); the op
+    still releases/finishes under the caller's command_lock.
 
     status is "ok" only when the change was seen in a 0x30 report written to
     the host; "applied" says whether controller state was changed at all.
@@ -198,7 +202,7 @@ def execute(pad: Any, op: str, args: Json, report_wait: float = REPORT_WAIT_S) -
             return transmitted(None, first_report_seq=None, last_report_seq=None)
         remaining = args["hold_ms"] / 1000.0 - (time.monotonic_ns() - pressed_ns) / 1e9
         if remaining > 0:
-            time.sleep(remaining)
+            _pause(remaining, interrupt)
         pad.release(args["button"])
         held_ms = round((time.monotonic_ns() - pressed_ns) / 1e6, 1)
         last = pad.wait_reported(pad.current_gen(), report_wait)
@@ -211,7 +215,7 @@ def execute(pad: Any, op: str, args: Json, report_wait: float = REPORT_WAIT_S) -
         first = pad.wait_reported(pad.current_gen(), report_wait)
         remaining = duration_ms / 1000.0 - (time.monotonic_ns() - started_ns) / 1e9
         if first is not None and remaining > 0:
-            time.sleep(remaining)
+            _pause(remaining, interrupt)
         end_pitch = pad.finish_pitch_rotation()
         last = pad.wait_reported(pad.current_gen(), report_wait) if first is not None else None
         return transmitted(
@@ -241,6 +245,13 @@ def execute(pad: Any, op: str, args: Json, report_wait: float = REPORT_WAIT_S) -
         pad.neutral()
     seq = pad.wait_reported(pad.current_gen(), report_wait) if pad.is_streaming() else None
     return transmitted(seq, first_report_seq=seq, last_report_seq=seq)
+
+
+def _pause(seconds: float, interrupt: Optional[threading.Event]) -> None:
+    if interrupt is None:
+        time.sleep(seconds)
+    else:
+        interrupt.wait(seconds)
 
 
 def log_json(event: str, **fields: Any) -> None:
@@ -285,6 +296,9 @@ class _Session:
         self.session_id: Optional[str] = None
         self.role = "control"
         self.alive = True
+        self.sclc = False
+        self.sclc_epoch: Optional[int] = None
+        self.sclc_interrupt = threading.Event()
         self.last_rx_ns = time.monotonic_ns()
         self.busy = False
         self._send_lock = threading.Lock()
@@ -375,10 +389,16 @@ class _Session:
             self.send(_hello_reject("bad_request", "role must be control or observe"))
             return False
         self.role = role
+        self.sclc = is_sclc_client(role, msg.get("client"))
         self.session_id = str(msg.get("session_id") or uuid.uuid4().hex[:12])
-        if role == "control" and not self.server._claim_control(self, bool(msg.get("takeover"))):
-            self.send(_hello_reject("busy", "another control session is active"))
-            return False
+        if role == "control":
+            claimed = self.server._claim_control(self, bool(msg.get("takeover")))
+            if claimed == "sclc_disabled":
+                self.send(_hello_reject("sclc_disabled", "SCLC is stopped; manual sclc-enable required"))
+                return False
+            if not claimed:
+                self.send(_hello_reject("busy", "another control session is active"))
+                return False
         pad = self.server.pad
         self.send(
             {
@@ -494,10 +514,15 @@ class _Session:
                 else:
                     with pad.command_lock, pad.ownership_gate.source(MutationSource.V1):
                         start_ns = time.monotonic_ns()
-                        try:
-                            outcome = execute(pad, cmd["op"], cmd["args"], self.server.report_wait)
-                        except Exception as exc:  # report, never kill the session
-                            outcome = {"status": "error", "error": {"code": "internal", "message": str(exc)}}
+                        if self.sclc and not (self.alive and self.server.sclc.permits(self.sclc_epoch)):
+                            outcome = {"status": "rejected",
+                                       "error": {"code": "sclc_disabled", "message": "SCLC stopped"}}
+                        else:
+                            try:
+                                outcome = execute(pad, cmd["op"], cmd["args"], self.server.report_wait,
+                                                  self.sclc_interrupt if self.sclc else None)
+                            except Exception as exc:  # report, never kill the session
+                                outcome = {"status": "error", "error": {"code": "internal", "message": str(exc)}}
                         end_ns = time.monotonic_ns()
                     res = _result(cmd["id"], cmd["op"], outcome.pop("status"), recv_ns)
                     res.update(outcome)
@@ -551,6 +576,7 @@ class V1Server:
         self._control: Optional[_Session] = None
         self._sessions: List[_Session] = []
         self._threads: List[threading.Thread] = []
+        self.sclc = SclcGate()
 
     @property
     def address(self) -> Tuple[str, int]:
@@ -607,22 +633,77 @@ class V1Server:
                 self._sessions.append(session)
             threading.Thread(target=session.run, name="v1-session", daemon=True).start()
 
-    def _claim_control(self, session: _Session, takeover: bool) -> bool:
+    def _claim_control(self, session: _Session, takeover: bool) -> Any:
         gate = self.pad.ownership_gate
+        displaced_sclc = False
         with gate._lock, self._lock:
+            if session.sclc:
+                session.sclc_epoch = self.sclc.admit()
+                if session.sclc_epoch is None:
+                    return "sclc_disabled"
             if not gate.claim_human(session):
                 return False
             old = self._control
-            if old is not None and old.alive and not takeover:
+            if old is not None and old.alive and (not takeover or (session.sclc and not old.sclc)):
+                # Human control always wins: SCLC never displaces a live human session.
                 gate.release_human(session)
                 return False
+            if old is not None and old.sclc and not session.sclc:
+                self.sclc.stop("human_takeover")
+                old.sclc_interrupt.set()
+                displaced_sclc = True
             self._control = session
             if old is not None:
                 gate.release_human(old)
+        if displaced_sclc:
+            # Human takeover: SCLC is stopped and neutral before the human's hello is answered.
+            with self.pad.command_lock:
+                self.pad.neutral()
+            self.log("sclc_stop", reason="human_takeover", **self.sclc.status())
         if old is not None and old.alive:
             self.log("takeover", old_session_id=old.session_id, new_session_id=session.session_id)
             old.close()
         return True
+
+    def sclc_stop(self, reason: str = "manual_stop") -> Json:
+        """Disable SCLC; returns only after neutral if an SCLC session held control."""
+        self.sclc.stop(reason)
+        with self._lock:
+            target = self._control if self._control is not None and self._control.sclc else None
+            sclc_sessions = [s for s in self._sessions if s.sclc]
+        for session in sclc_sessions:
+            session.sclc_interrupt.set()
+        if target is not None:
+            with self.pad.command_lock:
+                self.pad.neutral()
+            target.close()
+        status = dict(self.sclc.status(), neutralized=target is not None)
+        self.log("sclc_stop", reason=reason, **status)
+        return status
+
+    def sclc_enable(self) -> Json:
+        gate = self.pad.ownership_gate
+        if not gate.generation_ready:
+            return dict(self.sclc.status(), enabled=False,
+                        refused="generation continuity unavailable: %s" % (gate.continuity_cause or "unknown"))
+        if gate.stopping:
+            return dict(self.sclc.status(), enabled=False, refused="emergency stop in progress")
+        self.sclc.enable()
+        status = self.sclc.status()
+        self.log("sclc_enable", **status)
+        return dict(status, enabled=True)
+
+    def sclc_engaged(self) -> bool:
+        """SCLC is enabled or any SCLC session still exists."""
+        if self.sclc.status()["sclc_enabled"]:
+            return True
+        with self._lock:
+            return any(s.sclc for s in self._sessions)
+
+    def sclc_status(self) -> Json:
+        with self._lock:
+            control = self._control
+        return dict(self.sclc.status(), sclc_session_active=control is not None and control.sclc)
 
     def _session_closed(self, session: _Session) -> None:
         with self._lock:

@@ -14,6 +14,7 @@ from safety import StopMarkerStore
 @dataclass
 class StopJob:
     received_ns: int
+    cause: str = "emergency_stop"
     done: threading.Event = field(default_factory=threading.Event)
     result: dict[str, Any] = field(default_factory=dict)
 
@@ -35,13 +36,15 @@ class StopCoordinator:
         for worker in self._workers:
             worker.start()
 
-    def submit(self) -> StopJob:
+    def submit(self, cause: str = "emergency_stop") -> StopJob:
+        if not isinstance(cause, str) or not cause:
+            raise ValueError("cause is required")
         with self._lock:
             if self._closed:
                 raise RuntimeError("stop coordinator closed")
             if self._active is not None:
                 return self._active
-            job = StopJob(time.monotonic_ns())
+            job = StopJob(time.monotonic_ns(), cause)
             self._active = job
             self._jobs.put_nowait(job)
             return job
@@ -60,9 +63,9 @@ class StopCoordinator:
             item = self._persist.get()
             if item is None:
                 return
-            generation, outcome, done = item
+            generation, outcome, done, cause = item
             try:
-                self.store.persist_latched(generation, "emergency_stop")
+                self.store.persist_latched(generation, cause)
                 outcome["latch_durable"] = True
                 outcome["pi_durable_mono_ns"] = time.monotonic_ns()
             except Exception as exc:
@@ -78,14 +81,14 @@ class StopCoordinator:
             result = {"pi_recv_mono_ns": job.received_ns, "latch_durable": False,
                       "neutral_hid_transmitted": False}
             try:
-                result.update(self.pad.activate_emergency_stop())
+                result.update(self.pad.activate_emergency_stop(cause=job.cause))
                 if result.get("internal_neutral"):
                     outcome: dict[str, Any] = {}
                     persisted = threading.Event()
                     try:
                         self._persist.put_nowait(
                             (result.get("generation", self.pad.ownership_gate.state.generation),
-                             outcome, persisted))
+                             outcome, persisted, job.cause))
                         if persisted.wait(0.25):
                             result.update(outcome)
                         else:

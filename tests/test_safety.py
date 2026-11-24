@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 
 from procon import ControlServer, ProController, ProconClient, initialize_safety_state, run_cli_command
 from protocol_v1 import V1Client, V1Server
 from safety import (
+    CONTINUITY_LOST,
+    CONTINUITY_VERIFIED,
+    MARKER_SCHEMA,
+    MARKER_SCHEMA_V1,
     MutationSource,
     OwnershipDenied,
     OwnershipGate,
     SafetyState,
     SafetyStateError,
     StopMarkerStore,
+    _checksum,
+    _payload,
 )
 
 
@@ -183,6 +191,193 @@ class OwnershipGateTests(unittest.TestCase):
         self.assertEqual(gate.state, state)
         self.assertEqual(gate.owner.value, "none")
         self.assertEqual(pad.state_dict()["buttons"], [])
+
+
+def verified_store(directory: str) -> StopMarkerStore:
+    root = Path(directory)
+    store = StopMarkerStore(root / "state", root / "state.initialized")
+    store.initialize_store()
+    return store
+
+
+class SafetyV2ContinuityTests(unittest.TestCase):
+    def test_v1_records_load_but_do_not_grant_continuity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = StopMarkerStore(root / "state", root / "state.initialized")
+            store._ensure_directory()
+            payload = _payload(SafetyState(4, True, "legacy_stop"), None)
+            encoded = (json.dumps(dict(payload, checksum=_checksum(payload)),
+                                  sort_keys=True, separators=(",", ":")) + "\n")
+            for path in store.paths:
+                path.write_text(encoded, encoding="utf-8")
+            loaded = store.load_with_continuity()
+            self.assertEqual(loaded.state, SafetyState(4, True, "legacy_stop"))
+            self.assertFalse(loaded.generation_continuity)
+            self.assertEqual(payload["schema"], MARKER_SCHEMA_V1)
+            gate = initialize_safety_state(
+                ProController(reset_udc=False, verbose=False), store)
+            self.assertEqual(gate.generation, 4)
+            self.assertFalse(gate.generation_ready)
+            self.assertTrue(gate.state.requires_human_rearm)
+
+    def test_verified_startup_advances_high_water_and_keeps_the_latch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = verified_store(directory)
+            self.assertTrue(store.load_with_continuity().generation_continuity)
+            gate = initialize_safety_state(
+                ProController(reset_udc=False, verbose=False), store)
+            self.assertEqual(gate.generation, 1)
+            self.assertEqual(gate.state, SafetyState(1, True, "store_initialized"))
+            self.assertTrue(gate.generation_ready)
+            self.assertEqual(store.load_with_continuity().state.generation, 1)
+            records = [store._read_record(path) for path in store.paths]
+            self.assertTrue(any(record is not None and record.state.generation == 1
+                                and record.continuity == CONTINUITY_VERIFIED
+                                for record in records))
+            with self.assertRaises(OwnershipDenied):
+                gate.reserve_autonomy()
+
+    def test_unmarked_clear_history_does_not_advance_or_arm(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = StopMarkerStore(root / "state", root / "state.initialized")
+            store._ensure_directory()
+            for path in store.paths:
+                store._write_atomic(path, SafetyState(20, False, "old_clear"))
+            gate = initialize_safety_state(
+                ProController(reset_udc=False, verbose=False), store)
+            self.assertEqual(gate.generation, 20)
+            self.assertEqual(gate.state.cause, "generation_continuity_unavailable")
+            self.assertTrue(gate.state.requires_human_rearm)
+            self.assertFalse(gate.generation_ready)
+
+    def test_stop_on_a_verified_store_keeps_verified_continuity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = verified_store(directory)
+            gate = initialize_safety_state(
+                ProController(reset_udc=False, verbose=False), store)
+            # The latch is set, so this persists the same way an emergency stop
+            # does after a tested clear-latch gate: write a newer verified slot.
+            state = store.persist_latched(gate.generation + 1, "lease_expired")
+            loaded = store.load_with_continuity()
+            self.assertTrue(loaded.generation_continuity)
+            self.assertEqual(loaded.state, state)
+            self.assertEqual(loaded.state.cause, "lease_expired")
+            newest = [store._read_record(path) for path in store.paths]
+            self.assertTrue(any(record is not None and record.state == state
+                                and record.continuity == CONTINUITY_VERIFIED
+                                for record in newest))
+            self.assertEqual(MARKER_SCHEMA, "procon-safety-v2")
+
+    def test_stop_without_a_high_water_is_marked_lost(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = StopMarkerStore(directory)
+            store.persist_latched(1, "emergency_stop")
+            record = store._read_record(store.paths[0])
+            self.assertIsNotNone(record)
+            self.assertEqual(record.continuity, CONTINUITY_LOST)
+            self.assertFalse(store.load_with_continuity().generation_continuity)
+
+    def test_initialize_store_refuses_existing_pi_data(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = verified_store(directory)
+            with self.assertRaises(SafetyStateError):
+                store.initialize_store()
+
+    def test_cancel_does_not_rewrite_a_verified_latch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = verified_store(directory)
+            before = store.load_with_continuity()
+            gate = OwnershipGate(SafetyState(before.state.generation, False, "test_only"))
+            gate.reserve_autonomy()
+            with gate.cancel_transition() as enforce:
+                self.assertTrue(enforce)
+            self.assertTrue(gate.finish_cancel(gate.generation))
+            self.assertFalse(gate.state.requires_human_rearm)
+            self.assertEqual(store.load_with_continuity().state, before.state)
+            self.assertTrue(store.load_with_continuity().generation_continuity)
+
+
+def _write_record(path: Path, state: SafetyState, continuity: str) -> None:
+    payload = _payload(state, continuity)
+    encoded = json.dumps(dict(payload, checksum=_checksum(payload)),
+                         sort_keys=True, separators=(",", ":")) + "\n"
+    path.write_text(encoded, encoding="utf-8")
+
+
+def observed_pi_store(directory: str, marker: str = "valid") -> StopMarkerStore:
+    """Disposable copy of the slot generations observed on the Pi, not the live files."""
+    root = Path(directory)
+    state = root / "procon"
+    store = StopMarkerStore(state, root / "procon.initialized")
+    store._ensure_directory()
+    _write_record(store.paths[0], SafetyState(13, True, "store_initialized"), CONTINUITY_VERIFIED)
+    _write_record(store.paths[1], SafetyState(12, True, "store_initialized"), CONTINUITY_VERIFIED)
+    if marker == "valid":
+        store._publish_marker_locked()
+    elif marker == "bad-checksum":
+        store._publish_marker_locked()
+        text = store.marker_path.read_text(encoding="utf-8").replace("0", "1", 1)
+        store.marker_path.write_text(text, encoding="utf-8")
+    elif marker == "wrong-directory":
+        other = StopMarkerStore(root / "other", store.marker_path)
+        other._publish_marker_locked()
+    elif marker != "absent":
+        raise AssertionError(marker)
+    return store
+
+
+class InitializationMarkerTests(unittest.TestCase):
+    def test_marker_must_match_schema_directory_and_checksum(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            valid = observed_pi_store(directory)
+            self.assertTrue(valid._marker_valid())
+            loaded = valid.load_with_continuity()
+            self.assertTrue(loaded.generation_continuity)
+            self.assertEqual(loaded.state, SafetyState(13, True, "store_initialized"))
+
+        cases = ("absent", "bad-checksum", "wrong-directory")
+        for marker in cases:
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
+                store = observed_pi_store(directory, marker)
+                self.assertFalse(store._marker_valid())
+                loaded = store.load_with_continuity()
+                self.assertFalse(loaded.generation_continuity)
+                self.assertEqual(loaded.continuity_cause, "continuity_lost")
+                self.assertEqual(loaded.state.generation, 13)
+
+    def test_generation_14_only_when_the_initialization_marker_is_valid(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = observed_pi_store(directory, "valid")
+            gate = initialize_safety_state(
+                ProController(reset_udc=False, verbose=False), store)
+            self.assertEqual(gate.generation, 14)
+            self.assertEqual(gate.state, SafetyState(14, True, "store_initialized"))
+            self.assertTrue(gate.generation_ready)
+            self.assertEqual(gate.continuity_cause, "")
+            durable = store.load_with_continuity()
+            self.assertTrue(durable.generation_continuity)
+            self.assertEqual(durable.state.generation, 14)
+            generations = sorted(record.state.generation
+                                 for record in (store._read_record(path) for path in store.paths)
+                                 if record is not None)
+            self.assertEqual(generations, [13, 14])
+            with self.assertRaises(OwnershipDenied):
+                gate.reserve_autonomy()
+
+        for marker in ("absent", "bad-checksum", "wrong-directory"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
+                store = observed_pi_store(directory, marker)
+                before = sorted(path.read_text(encoding="utf-8") for path in store.paths)
+                gate = initialize_safety_state(
+                    ProController(reset_udc=False, verbose=False), store)
+                after = sorted(path.read_text(encoding="utf-8") for path in store.paths)
+                self.assertEqual(after, before)
+                self.assertEqual(gate.generation, 13)
+                self.assertFalse(gate.generation_ready)
+                self.assertTrue(gate.state.requires_human_rearm)
+                self.assertNotEqual(gate.generation, 14)
 
 
 if __name__ == "__main__":

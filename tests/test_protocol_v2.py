@@ -9,14 +9,16 @@ import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 from procon import ProController
 from protocol_v2 import (MAX_HANDSHAKES, MAX_NONSTOP, MAX_REQUESTS, V2Server,
                          load_roles, parse_bind, server_context)
-from safety import Owner, SafetyState
+from safety import Owner, OwnershipGate, SafetyState
 from safety import StopMarkerStore
 from emergency_stop import StopCoordinator
+from lease import LeaseCoordinator
 
 
 class ProtocolV2Tests(unittest.TestCase):
@@ -312,6 +314,70 @@ class ProtocolV2Tests(unittest.TestCase):
                     stream.close(); conn.close()
                 self.pad.stop()
                 coordinator.close()
+
+    def _exchange(self, stream, message: dict) -> dict:
+        stream.write((json.dumps(message) + "\n").encode())
+        stream.flush()
+        self.assertEqual(json.loads(stream.readline())["type"], "ack")
+        return json.loads(stream.readline())
+
+    def test_lease_over_tls_and_rearm_stays_disabled(self) -> None:
+        fingerprint = next(key for key, role in self.roles.items() if role == "executor")
+        self.pad.ownership_gate = OwnershipGate(SafetyState(2, False, "test_only"))
+        self.pad.neutral()
+        with tempfile.TemporaryDirectory() as directory:
+            stop = StopCoordinator(self.pad, StopMarkerStore(directory))
+            lease = LeaseCoordinator(self.pad, stop, frozenset({fingerprint}), min_renew_ms=0)
+            self.server.stop_coordinator = stop
+            self.server.lease_coordinator = lease
+            human, human_stream = self.connect("human", "human")
+            executor, executor_stream = self.connect("executor", "executor")
+            try:
+                hello = json.loads(human_stream.readline())
+                self.assertIn("autonomy_arm_v1", hello["capabilities"])
+                self.assertIn("rearm_disabled_v1", hello["capabilities"])
+                self.assertEqual(json.loads(executor_stream.readline())["role"], "executor")
+                task = str(uuid.uuid4())
+                armed = self._exchange(human_stream, {
+                    "v": 2, "type": "arm", "id": "arm-1", "task_id": task,
+                    "source_manifest_sha256": "ab" * 32, "task_deadline_ms": 30000,
+                    "executor_identity": fingerprint})
+                self.assertEqual(armed["status"], "ok", armed)
+                attached = self._exchange(executor_stream, {
+                    "v": 2, "type": "attach", "id": "attach-1", "task_id": task,
+                    "authority_generation": armed["authority_generation"],
+                    "attach_nonce": armed["attach_nonce"]})
+                self.assertEqual(attached["status"], "ok", attached)
+                ping = json.loads(self._ping(executor_stream))
+                self.assertEqual(ping["status"], "ok")
+                self.assertEqual(attached["lease_expires_pi_mono_ns"],
+                                 lease._active.expires_ns)
+                pressed = self._exchange(executor_stream, {
+                    "v": 2, "type": "cmd", "id": "cmd-1", "lease_id": attached["lease_id"],
+                    "authority_generation": armed["authority_generation"], "task_id": task,
+                    "seq": 1, "planned_deadline_pi_mono_ns": time.monotonic_ns() + 1_000_000_000,
+                    "max_queue_ms": 100, "op": "press", "args": {"buttons": ["a"]}})
+                self.assertTrue(pressed.get("applied"), pressed)
+                self.assertIn("a", self.pad.state_dict()["buttons"])
+                human_stream.write(b'{"v":2,"type":"rearm","id":"no-rearm"}\n')
+                human_stream.flush()
+                self.assertEqual(json.loads(human_stream.readline())["error"]["code"], "rearm_disabled")
+                canceled = self._exchange(human_stream, {
+                    "v": 2, "type": "cancel", "id": "cancel-1", "task_id": task,
+                    "authority_generation": armed["authority_generation"],
+                    "reason": "operator_cancel"})
+                self.assertIn(canceled["status"], ("ok", "degraded"))
+                self.assertFalse(self.pad.ownership_gate.state.requires_human_rearm)
+                self.assertEqual(self.pad.state_dict()["buttons"], [])
+            finally:
+                human_stream.close(); human.close()
+                executor_stream.close(); executor.close()
+                lease.close(); stop.close()
+
+    def _ping(self, stream) -> bytes:
+        stream.write(b'{"v":2,"type":"ping","id":"ping-1"}\n')
+        stream.flush()
+        return stream.readline()
 
 
 if __name__ == "__main__":

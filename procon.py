@@ -43,6 +43,7 @@ API (second process, talks to the daemon socket):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -56,7 +57,15 @@ import threading
 import time
 from typing import Dict, Iterable, Optional, Tuple
 
-from safety import MutationSource, OwnershipDenied, OwnershipGate, SafetyState, StopMarkerStore
+from safety import (
+    MAX_AUTHORITY_GENERATION,
+    MutationSource,
+    OwnershipDenied,
+    OwnershipGate,
+    SafetyState,
+    SafetyStateError,
+    StopMarkerStore,
+)
 
 HIDG_DEFAULT = "/dev/hidg0"
 SOCKET_DEFAULT = "/run/procon.sock"
@@ -64,11 +73,18 @@ SOCKET_DEFAULT = "/run/procon.sock"
 # Prefer root:procon 0660 if you add a procon group.
 SOCKET_MODE = 0o666
 SAFETY_STATE_DIR = "/var/lib/procon"
+SAFETY_MARKER_PATH = "/var/lib/procon.initialized"
 REPORT_SIZE = 64
 STICK_CENTER = 0x800  # 2048; 12-bit neutral
 STICK_MAX = 0xFFF
 ACCEL_1G = 4096  # uncalibrated counts per g (hid-nintendo / dekuNukem)
 USB_INTERVAL_S = 0.008  # HID bInterval 8 on full-speed → ~125 Hz
+# SCLC link-loss STOP: no 0x30 report delivered for this long while streaming.
+LINK_STALL_S = 0.5
+# A new stream waits this long for a link-loss STOP before neutralizing directly.
+LINK_STOP_WAIT_S = 2.0
+# Unix-socket commands only a root peer (SO_PEERCRED uid 0) may run.
+ROOT_ONLY_COMMANDS = ("sclc-enable",)
 
 # Public wired Pro dump (mzyy94 bypass_procon_log): Nintendo OUI 04:03:D6.
 MAC_BE = bytes.fromhex("0403d61d861f")
@@ -354,6 +370,10 @@ class ProController:
         self._rumble_last_log = 0.0
         self._rumble_suppressed = 0
         self._stream_report_logged = False
+        self.link_stall_s = LINK_STALL_S
+        self._last_report_ok = time.monotonic()
+        self._link_stop_lock = threading.Lock()
+        self._link_stop_thread: Optional[threading.Thread] = None
 
         self.timer = 0
         self.buttons = bytearray(3)
@@ -369,6 +389,8 @@ class ProController:
 
         # Serializes every command source (stdin, Unix socket, protocol v1).
         self.command_lock = threading.RLock()
+        # Protocol v1 server owning the runtime SCLC gate (None: no SCLC path).
+        self.sclc_control = None
         self.started_mono_ns = time.monotonic_ns()
         # state_gen bumps on every input change; report_seq counts successful
         # 0x30 writes and reported_gen is the newest state_gen they carried.
@@ -425,24 +447,23 @@ class ProController:
         with self._lock:
             return self.state_gen
 
-    def activate_emergency_stop(self, timeout: float = 0.1) -> dict:
-        """Fence HID writes before activation; a stuck kernel write is degraded."""
+    def _fence_neutral(self, transition, preserved_error: str, timeout: float) -> dict:
+        """Run one priority neutral inside an already-defined gate transition."""
         if not self._write_lock.acquire(timeout=timeout):
-            # No claim of an activated HID fence is made on this failure.
-            with self.ownership_gate.stop_transition() as enforce:
+            with transition() as enforce:
                 if enforce:
                     with self._lock:
                         self._tx_epoch += 1
                         self.neutral()
                         self._neutral_stop_gen = self.state_gen
                         self.neutral_write_evidence = None
-            return {"activated": False, "internal_neutral": enforce,
+            return {"activated": False, "internal_neutral": bool(enforce),
                     "error": "hid_fence_timeout"}
         try:
-            with self.ownership_gate.stop_transition() as enforce:
+            with transition() as enforce:
                 if not enforce:
                     return {"activated": False, "internal_neutral": False,
-                            "error": "human_owner_active"}
+                            "error": preserved_error}
                 activation_ns = time.monotonic_ns()
                 with self._lock:
                     self._tx_epoch += 1
@@ -458,6 +479,16 @@ class ProController:
                         "neutral_state_gen": self._neutral_stop_gen}
         finally:
             self._write_lock.release()
+
+    def activate_emergency_stop(self, timeout: float = 0.1, cause: str = "emergency_stop") -> dict:
+        """Fence HID writes before activation; a stuck kernel write is degraded."""
+        return self._fence_neutral(
+            lambda: self.ownership_gate.stop_transition(cause), "human_owner_active", timeout)
+
+    def activate_task_cancel(self, timeout: float = 0.1) -> dict:
+        """Priority neutral for one task. Does not set the durable stop latch."""
+        return self._fence_neutral(
+            self.ownership_gate.cancel_transition, "cancel_not_owner", timeout)
 
     def is_streaming(self) -> bool:
         return self._stream.is_set()
@@ -625,7 +656,12 @@ class ProController:
                     if not isinstance(report, InputReport) or report.epoch != self._tx_epoch:
                         return False
             written = self._write_device(report, trace)
+            if report and report[0] == 0x30 and not written and self._stream.is_set() \
+                    and not self._stop.is_set() \
+                    and time.monotonic() - self._last_report_ok >= self.link_stall_s:
+                self._link_lost("report_stall")
             if written and report[0] == 0x30:
+                self._last_report_ok = time.monotonic()
                 with self._report_cond:
                     self.report_seq += 1
                     self.reported_gen = report.state_gen
@@ -662,6 +698,7 @@ class ProController:
             if exc.errno in (19, 32, 107, 108, 113):
                 if trace:
                     self.log("TX failed errno %d: %s" % (exc.errno, buf.hex()))
+                self._link_lost("write_errno_%d" % exc.errno)
                 return False
             self.log("write error:", exc)
             return False
@@ -669,12 +706,71 @@ class ProController:
     def _bump_timer(self) -> None:
         self.timer = (self.timer + 1) & 0xFF
 
+    # --- SCLC link-loss STOP ------------------------------------------------
+
+    def _link_lost(self, cause: str) -> None:
+        """Latched SCLC STOP when the USB link drops or the host re-handshakes.
+
+        Runs the v1 server's sclc_stop on its own thread so HID threads never
+        wait for command_lock; a new stream waits for it (_await_link_stop).
+        Human sessions and their input are left alone, as with sclc-stop.
+        Called under _write_lock: sclc_engaged() may take only the v1 session
+        lock and the SclcGate lock, and neither may be held while writing HID.
+        """
+        control = self.sclc_control
+        if control is None:
+            return
+        with self._link_stop_lock:
+            running = self._link_stop_thread
+            if running is not None and running.is_alive():
+                return
+            if not control.sclc_engaged():
+                return
+            thread = threading.Thread(target=control.sclc_stop, args=("link_lost:" + cause,),
+                                      name="sclc-link-stop", daemon=True)
+            self._link_stop_thread = thread
+            thread.start()
+        self._log_after_stop("SCLC link lost (%s): stopping SCLC" % cause)
+
+    def _await_link_stop(self) -> None:
+        """Hold a new 0x30 stream until any link-loss STOP has neutralized."""
+        thread = self._link_stop_thread
+        if thread is None or not thread.is_alive():
+            return
+        thread.join(LINK_STOP_WAIT_S)
+        if thread.is_alive():
+            self.neutral()
+            self._log_after_stop("SCLC link-loss STOP still running; neutralized before streaming")
+
+    def _log_after_stop(self, message: str) -> None:
+        # Stdout (journald) may fail or block; the STOP has already been started.
+        try:
+            self.log_always(message)
+        except (OSError, ValueError):
+            pass
+
+    def _start_stream(self) -> None:
+        self._await_link_stop()
+        self._last_report_ok = time.monotonic()
+        self._stream_report_logged = False
+        self._stream.set()
+
     # --- USB init 0x80 / 0x81 ---------------------------------------------
 
     def _handle_usb_cmd(self, data: bytes) -> None:
         if len(data) < 2:
             return
         cmd = data[1]
+        if cmd in (0x01, 0x02, 0x03, 0x05):
+            # The host (re)negotiating means the link was (re)established.
+            try:
+                self._handle_usb_handshake(cmd, data)
+            finally:
+                self._link_lost("usb_80_%02x" % cmd)
+            return
+        self._handle_usb_handshake(cmd, data)
+
+    def _handle_usb_handshake(self, cmd: int, data: bytes) -> None:
         if cmd == 0x01:
             # 81 01 00 03 + MAC little-endian (wired dump). Type 03 = Pro.
             self._write(
@@ -690,8 +786,7 @@ class ProController:
             self.log("USB 80 03 baud → 81 03")
         elif cmd == 0x04:
             self.log_always("USB 80 04 force USB HID — starting 0x30 stream")
-            self._stream_report_logged = False
-            self._stream.set()
+            self._start_stream()
         elif cmd == 0x05:
             # nscon stops reports here. A new 80 04 starts a fresh stream.
             self._stream.clear()
@@ -728,7 +823,7 @@ class ProController:
             self._write(self.pack_0x21(0x80, sub), trace=True)
             self.log("sub 0x03 input mode %02x" % arg)
             if arg == 0x30:
-                self._stream.set()
+                self._start_stream()
         elif sub == 0x04:
             self._write(self.pack_0x21(0x83, sub, bytes(14)), trace=True)
         elif sub == 0x08:
@@ -928,6 +1023,7 @@ HELP_TEXT = (
     "  hold <btn> <seconds>\n"
     "  neutral               # release all, center sticks, zero IMU orientation\n"
     "  status\n"
+    "  sclc-stop | sclc-enable | sclc-status   # SCLC v1 sessions; starts disabled\n"
     "  help\n"
     "  quit                  # stdin: stop daemon; socket: close this client"
 )
@@ -1001,6 +1097,15 @@ def _run_cli_command(pad: ProController, line: str) -> str:
             pad.neutral()
         elif cmd == "status":
             return pad.snapshot()
+        elif cmd in SCLC_CLI_COMMANDS:
+            control = pad.sclc_control
+            if control is None:
+                return json.dumps({"sclc_enabled": False, "sclc_available": False})
+            if cmd == "sclc-stop":
+                return json.dumps(control.sclc_stop("manual_stop"))
+            if cmd == "sclc-enable":
+                return json.dumps(control.sclc_enable())
+            return json.dumps(control.sclc_status())
         else:
             raise CommandError("unknown command %r (help for list)" % cmd)
     except CommandError:
@@ -1010,17 +1115,42 @@ def _run_cli_command(pad: ProController, line: str) -> str:
     return ""
 
 
+SCLC_CLI_COMMANDS = ("sclc-stop", "sclc-enable", "sclc-status")
+
+
+def _cli_lock(pad: ProController, line: str) -> "contextlib.AbstractContextManager":
+    """SCLC gate commands take command_lock themselves, after disabling SCLC."""
+    words = line.split()
+    if words and words[0].lower() in SCLC_CLI_COMMANDS:
+        return contextlib.nullcontext()
+    return pad.command_lock
+
+
 def _json_reply(ok: bool, text: str) -> bytes:
     return (json.dumps({"ok": ok, "text": text}, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def peer_uid(conn: socket.socket) -> Optional[int]:
+    """Kernel-reported uid of a Unix-socket peer; None where SO_PEERCRED is unavailable."""
+    opt = getattr(socket, "SO_PEERCRED", None)
+    if opt is None:
+        return None
+    try:
+        creds = conn.getsockopt(socket.SOL_SOCKET, opt, struct.calcsize("3i"))
+    except OSError:
+        return None
+    return struct.unpack("3i", creds)[1]
 
 
 class ControlServer:
     """Unix-socket command channel. Same language as stdin. Does not open hidg."""
 
-    def __init__(self, pad: ProController, path: str = SOCKET_DEFAULT, mode: int = SOCKET_MODE) -> None:
+    def __init__(self, pad: ProController, path: str = SOCKET_DEFAULT, mode: int = SOCKET_MODE,
+                 peer_uid=peer_uid) -> None:
         self.pad = pad
         self.path = path
         self.mode = mode
+        self.peer_uid = peer_uid
         self._sock: Optional[socket.socket] = None
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -1075,6 +1205,7 @@ class ControlServer:
     def _handle_conn(self, conn: socket.socket) -> None:
         buf = b""
         self.pad.ownership_gate.claim_human(conn)
+        uid = self.peer_uid(conn)
         try:
             conn.settimeout(120.0)
             while not self._stop.is_set():
@@ -1093,8 +1224,14 @@ class ControlServer:
                     if not line:
                         continue
                     self.pad.ownership_gate.claim_human(conn)
+                    words = line.split()
+                    if words and words[0].lower() in ROOT_ONLY_COMMANDS and uid != 0:
+                        self.pad.log_always("%s refused on control socket: peer uid %s" % (words[0].lower(), uid))
+                        conn.sendall(_json_reply(False, "%s requires root on the control socket (use sudo)"
+                                                 % words[0].lower()))
+                        continue
                     try:
-                        with self.pad.command_lock:
+                        with _cli_lock(self.pad, line):
                             text = run_cli_command(self.pad, line, MutationSource.UNIX_SOCKET)
                     except CommandQuit:
                         conn.sendall(_json_reply(True, "bye"))
@@ -1230,12 +1367,38 @@ def send_command(line: str, path: str = SOCKET_DEFAULT, timeout: float = 60.0) -
 
 
 def initialize_safety_state(pad: ProController, store: StopMarkerStore) -> OwnershipGate:
-    """Load fail-closed state, disarm ownership, and force full neutral."""
+    """Advance a verified generation, disarm autonomy, and force full neutral.
+
+    A missing, incomplete, corrupt, exhausted, or unwritable high-water never
+    authorizes continuity. The daemon remains usable for supervised human
+    control, but the gate refuses autonomous reservation.
+    """
+    generation_ready = False
+    continuity_cause = "startup_storage_failed"
     try:
-        loaded = store.load()
-    except OSError:
-        loaded = SafetyState(0, True, "storage_unreadable_generation_unknown")
-    gate = OwnershipGate(SafetyState(loaded.generation + 1, True, "daemon_restart"))
+        loaded = store.load_with_continuity()
+        state = loaded.state
+        continuity_cause = loaded.continuity_cause
+        if loaded.generation_continuity and state.generation < MAX_AUTHORITY_GENERATION:
+            state = store.persist_generation(state.generation + 1, startup=True)
+            generation_ready = True
+            continuity_cause = ""
+        elif state.generation >= MAX_AUTHORITY_GENERATION:
+            state = SafetyState(state.generation, True, "generation_exhausted")
+            continuity_cause = "generation_exhausted"
+        elif not state.requires_human_rearm:
+            state = SafetyState(state.generation, True, "generation_continuity_unavailable")
+    except (OSError, SafetyStateError):
+        continuity_cause = "startup_storage_failed"
+        try:
+            prior = store.load()
+        except OSError:
+            prior = SafetyState(0, True, "storage_unreadable_generation_unknown")
+        cause = prior.cause if prior.requires_human_rearm else "generation_persistence_failed"
+        state = SafetyState(prior.generation, True, cause)
+    gate = OwnershipGate(state)
+    gate.generation_ready = generation_ready
+    gate.continuity_cause = continuity_cause
     pad.ownership_gate = gate
     pad.neutral()
     return gate
@@ -1415,7 +1578,7 @@ def _serve_commands(pad: ProController, socket_path: Optional[str], quiet: bool)
                     )
                 continue
             try:
-                with pad.command_lock:
+                with _cli_lock(pad, line):
                     text = run_cli_command(pad, line, MutationSource.STDIN)
             except CommandQuit:
                 break
@@ -1479,10 +1642,30 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser.add_argument("--v2-key", metavar="PATH")
     parser.add_argument("--v2-ca", metavar="PATH")
     parser.add_argument("--v2-roles", metavar="PATH")
+    parser.add_argument(
+        "--enable-rearm",
+        action="store_true",
+        help="allow authenticated human v2 rearm (requires --v2-listen); off by default",
+    )
+    parser.add_argument(
+        "--init-safety-store",
+        action="store_true",
+        help="maintenance: create a new stop-marker store and its initialization "
+        "marker (refuses if either already exists); run with the daemon stopped",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.self_test:
         return _self_test()
+
+    if args.init_safety_store:
+        try:
+            StopMarkerStore(SAFETY_STATE_DIR, SAFETY_MARKER_PATH).initialize_store()
+        except (OSError, SafetyStateError) as exc:
+            print("init-safety-store refused: %s" % exc, file=sys.stderr)
+            return 1
+        print("safety store initialized at %s (marker %s)" % (SAFETY_STATE_DIR, SAFETY_MARKER_PATH))
+        return 0
 
     if args.send:
         line = " ".join(args.send)
@@ -1510,6 +1693,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     v1_token = None
     v2_config = None
+    enable_rearm = bool(args.enable_rearm)
+    if enable_rearm and not args.v2_listen:
+        print("protocol v2: --enable-rearm requires --v2-listen", file=sys.stderr)
+        return 1
     if args.v2_listen:
         if not all((args.v2_cert, args.v2_key, args.v2_ca, args.v2_roles)):
             print("protocol v2: certificate, key, CA and role registry are required", file=sys.stderr)
@@ -1539,7 +1726,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         )
         return 1
 
-    safety_store = StopMarkerStore(SAFETY_STATE_DIR)
+    safety_store = StopMarkerStore(SAFETY_STATE_DIR, SAFETY_MARKER_PATH)
     pad = ProController(
         device=args.device,
         stream_hz=args.hz,
@@ -1569,6 +1756,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
         host, port = parse_listen(args.v1_listen)
         v1_server = V1Server(pad, host, port, v1_token)
+        pad.sclc_control = v1_server
         try:
             v1_server.start()
         except OSError as exc:
@@ -1578,17 +1766,29 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     v2_server = None
     stop_coordinator = None
+    lease_coordinator = None
     if v2_config:
         from protocol_v2 import V2Server
         from emergency_stop import StopCoordinator
+        from lease import LeaseCoordinator
         stop_coordinator = StopCoordinator(pad, safety_store)
-        v2_server = V2Server(pad, *v2_config, stop_coordinator=stop_coordinator)
+        identities = frozenset(
+            fingerprint for fingerprint, role in v2_config[3].items() if role == "executor")
+        lease_coordinator = LeaseCoordinator(pad, stop_coordinator, identities)
+        v2_server = V2Server(
+            pad, *v2_config,
+            stop_coordinator=stop_coordinator,
+            lease_coordinator=lease_coordinator,
+            rearm_enabled=enable_rearm,
+            safety_store=safety_store,
+        )
         try:
             v2_server.start()
         except OSError as exc:
             print("cannot listen for protocol v2: %s" % exc, file=sys.stderr)
             if v1_server is not None:
                 v1_server.stop()
+            lease_coordinator.close()
             stop_coordinator.close()
             pad.stop()
             return 1
@@ -1601,6 +1801,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     finally:
         if v2_server is not None:
             v2_server.stop()
+        if lease_coordinator is not None:
+            lease_coordinator.close()
         if stop_coordinator is not None:
             stop_coordinator.close()
         if v1_server is not None:

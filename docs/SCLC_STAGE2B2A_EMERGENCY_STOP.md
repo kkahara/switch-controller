@@ -1,8 +1,11 @@
 # SCLC S2B-2A local emergency-stop primitive
 
-Status: local implementation and fake-Pi verification only. No autonomous
-execution, leases, human rearm, production credential provisioning, physical
-recovery or hardware deployment is implemented or authorized by this file.
+S2B-2B adds the local task lease, ordinary cancellation, and expiry latch.
+See [S2B-2B lease verification](SCLC_STAGE2B2B_LEASE.md). Rearm remains disabled.
+
+Status: local implementation and fake-Pi verification of the stop primitive.
+This file does not implement leases, human rearm, production credential
+provisioning, physical recovery, or hardware deployment.
 
 ## Stop outcomes and independence
 

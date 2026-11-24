@@ -427,19 +427,26 @@ class CrashFaults(unittest.TestCase):
                 reboot = FakePad()
                 gate = initialize_safety_state(reboot, StopMarkerStore(directory))
                 self.assertTrue(gate.state.requires_human_rearm)
-                self.assertGreaterEqual(gate.generation, 3)
+                # Two lost records and no initialization marker are not a
+                # high-water, so startup must not mint generation 3.
+                self.assertGreaterEqual(gate.generation, 2)
+                self.assertFalse(gate.generation_ready)
                 assert_neutral(self, reboot)
 
     def test_clear_markers_always_require_rearm_after_restart(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = StopMarkerStore(directory)
+            root = Path(directory)
+            store = StopMarkerStore(root / "state", root / "state.initialized")
             store._ensure_directory()
             for path in store.paths:
                 store._write_atomic(path, SafetyState(20, False, "old_clear"))
+            store._publish_marker_locked()
             pad = FakePad()
             gate = initialize_safety_state(pad, store)
             self.assertEqual(gate.generation, 21)
+            self.assertEqual(gate.state.cause, "daemon_restart")
             self.assertTrue(gate.state.requires_human_rearm)
+            self.assertTrue(gate.generation_ready)
             with self.assertRaises(OwnershipDenied):
                 gate.reserve_autonomy()
 

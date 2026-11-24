@@ -14,8 +14,10 @@ the approved stop path must be used. Neutralization never clears the latch or
 releases the reservation.
 
 While no autonomous owner is reserved, legacy human paths keep their existing
-behavior. A future v2-only authority reservation blocks all non-autonomous
-mutation. S2B-1A contains no production caller able to reserve that authority.
+behavior. An autonomous reservation blocks all non-autonomous mutation.
+S2B-2B `LeaseCoordinator.arm` is that caller, and it runs only when the latch
+is already clear. Rearm remains disabled, and daemon startup still forces the
+latch, so a normally started daemon cannot arm.
 
 ## Audited paths
 

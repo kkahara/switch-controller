@@ -3,14 +3,27 @@
 # remote files (joycontrol/ and the venv live only on the Pi). legacy/ is not
 # part of the runtime and is not copied.
 #
-#   ./deploy.sh                    # copy + tests; the running daemon is untouched
-#   ./deploy.sh --install-service  # also install procon.service and restart it (sudo)
-#   PI=s3-coaching@SwitchController1.local ./deploy.sh
+# Refuses unless S2B_GATE_B_APPROVED=yes. That approval is Gate B, not Gate A.
+#   S2B_GATE_B_APPROVED=yes ./deploy.sh
+#   S2B_GATE_B_APPROVED=yes ./deploy.sh --install-service
+#   PI=s3-coaching@SwitchController1.local S2B_GATE_B_APPROVED=yes ./deploy.sh
 
 set -euo pipefail
 
 PI="${PI:-s3-coaching@192.168.0.252}"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
+
+# Gate B is an explicit operator approval. Until it is set, do not copy, test,
+# or restart anything on the Pi. A copy replaces the on-disk program, and a
+# later crash restart would run it and may advance /var/lib/procon.
+if [ "${S2B_GATE_B_APPROVED:-}" != "yes" ]; then
+  echo "refusing deploy: S2B_GATE_B_APPROVED is not yes." >&2
+  echo "Gate A does not authorize rsync, on-Pi tests, or a service restart." >&2
+  exit 1
+fi
+
+# Refuse before any copy if this checkout would drop a deployed Pi protection.
+python3 "$ROOT/deploy_guard.py"
 
 rsync -av \
   --exclude .git/ \
