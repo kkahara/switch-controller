@@ -104,7 +104,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("WorkingDirectory=/opt/procon/current", unit)
         self.assertEqual(unit.count("/opt/procon/current/add_procon_gadget.sh"), 2)
         self.assertIn("/opt/procon/current/procon.py", unit)
-        self.assertIn("--v1-listen 0.0.0.0:47800", unit)
+        start = [line for line in unit.splitlines() if line.startswith("ExecStart=")][0]
+        self.assertIn("--v1-listen 127.0.0.1:47800", start)
+        self.assertNotIn("--v1-allow-network", start)
 
     def test_select_and_restage_refuse_a_writable_published_module(self):
         first = self.stage()

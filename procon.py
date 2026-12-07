@@ -24,7 +24,7 @@ CLI:
 
 Only one process may open /dev/hidg0. systemd runs this as a daemon (stdin is
 EOF); button/stick commands then arrive on the Unix socket, default
-/run/procon.sock (mode 0666 so user s3-coaching can connect).
+/run/procon.sock (mode 0660, group procon).
 
 API (same process, owns the gadget):
     from procon import ProController
@@ -69,9 +69,10 @@ from safety import (
 
 HIDG_DEFAULT = "/dev/hidg0"
 SOCKET_DEFAULT = "/run/procon.sock"
-# Personal Pi Zero: world-writable so s3-coaching can connect without a group.
-# Prefer root:procon 0660 if you add a procon group.
-SOCKET_MODE = 0o666
+# Group-restricted control channel (see docs/S2_NETWORK.md). Create group
+# `procon` and add accounts that may drive the pad before activation.
+SOCKET_MODE = 0o660
+SOCKET_GROUP = "procon"
 SAFETY_STATE_DIR = "/var/lib/procon"
 SAFETY_MARKER_PATH = "/var/lib/procon.initialized"
 REPORT_SIZE = 64
@@ -1146,10 +1147,11 @@ class ControlServer:
     """Unix-socket command channel. Same language as stdin. Does not open hidg."""
 
     def __init__(self, pad: ProController, path: str = SOCKET_DEFAULT, mode: int = SOCKET_MODE,
-                 peer_uid=peer_uid) -> None:
+                 group: Optional[str] = SOCKET_GROUP, peer_uid=peer_uid) -> None:
         self.pad = pad
         self.path = path
         self.mode = mode
+        self.group = group
         self.peer_uid = peer_uid
         self._sock: Optional[socket.socket] = None
         self._stop = threading.Event()
@@ -1160,6 +1162,16 @@ class ControlServer:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             sock.bind(self.path)
+            if self.group:
+                import grp
+                try:
+                    gid = grp.getgrnam(self.group).gr_gid
+                except KeyError as exc:
+                    sock.close()
+                    raise RuntimeError(
+                        "control socket group %r does not exist; create it or pass --socket-group ''"
+                        % self.group) from exc
+                os.chown(self.path, -1, gid)
             os.chmod(self.path, self.mode)
             sock.listen(8)
             sock.settimeout(0.4)
@@ -1454,7 +1466,7 @@ def _self_test() -> int:
 
     tmp = tempfile.mkdtemp(prefix="procon-sock-")
     sock_path = os.path.join(tmp, "procon.sock")
-    server = ControlServer(pad, sock_path)
+    server = ControlServer(pad, sock_path, group="")
     try:
         server.start()
         with ProconClient(sock_path, timeout=5.0) as client:
@@ -1495,14 +1507,19 @@ def _self_test() -> int:
     return 0
 
 
-def _serve_commands(pad: ProController, socket_path: Optional[str], quiet: bool) -> None:
+def _serve_commands(
+    pad: ProController,
+    socket_path: Optional[str],
+    quiet: bool,
+    socket_group: Optional[str] = SOCKET_GROUP,
+) -> None:
     """Stdin while it is a TTY; always the Unix socket. EOF (systemd) → socket only."""
     server: Optional[ControlServer] = None
     if socket_path:
-        server = ControlServer(pad, socket_path)
+        server = ControlServer(pad, socket_path, group=socket_group or None)
         try:
             server.start()
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             interactive = False
             try:
                 interactive = sys.stdin.isatty()
@@ -1627,14 +1644,25 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         help="pack handshake/0x30 reports without opening /dev/hidg0 and exit",
     )
     parser.add_argument(
+        "--socket-group",
+        metavar="NAME",
+        default=SOCKET_GROUP,
+        help="group owning /run/procon.sock (default %s; empty disables chgrp)" % SOCKET_GROUP,
+    )
+    parser.add_argument(
         "--v1-listen",
         metavar="HOST:PORT",
-        help="also serve protocol v1 (PROTOCOL.md) on TCP, e.g. 0.0.0.0:47800",
+        help="also serve protocol v1 (PROTOCOL.md) on TCP, e.g. 127.0.0.1:47800",
     )
     parser.add_argument(
         "--v1-token-file",
         metavar="PATH",
         help="file holding the protocol v1 shared token (required with --v1-listen)",
+    )
+    parser.add_argument(
+        "--v1-allow-network",
+        action="store_true",
+        help="allow non-loopback v1 bind (cleartext; prefer SSH tunnel to loopback)",
     )
     parser.add_argument("--v2-listen", metavar="HOST:PORT", help="enable experimental mTLS foundation")
     parser.add_argument("--v2-allow-network", action="store_true", help="allow non-loopback v2 bind")
@@ -1709,10 +1737,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         except (OSError, ValueError) as exc:
             print("protocol v2: %s" % exc, file=sys.stderr)
             return 1
+    v1_bind: Optional[Tuple[str, int]] = None
     if args.v1_listen:
-        from protocol_v1 import read_token_file
+        from protocol_v1 import parse_bind, read_token_file
 
         try:
+            v1_bind = parse_bind(args.v1_listen, args.v1_allow_network)
             v1_token = read_token_file(args.v1_token_file)
         except (OSError, ValueError) as exc:
             print("protocol v1: %s" % exc, file=sys.stderr)
@@ -1725,6 +1755,19 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             file=sys.stderr,
         )
         return 1
+
+    socket_group = args.socket_group or None
+    if not args.no_socket and socket_group:
+        import grp
+        try:
+            grp.getgrnam(socket_group)
+        except KeyError:
+            print(
+                "control socket group %r does not exist; create it or pass --socket-group ''"
+                % socket_group,
+                file=sys.stderr,
+            )
+            return 1
 
     safety_store = StopMarkerStore(SAFETY_STATE_DIR, SAFETY_MARKER_PATH)
     pad = ProController(
@@ -1751,10 +1794,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         pad.tap(args.tap)
 
     v1_server = None
-    if args.v1_listen:
-        from protocol_v1 import V1Server, parse_listen
+    if v1_bind is not None:
+        from protocol_v1 import V1Server
 
-        host, port = parse_listen(args.v1_listen)
+        host, port = v1_bind
         v1_server = V1Server(pad, host, port, v1_token)
         pad.sclc_control = v1_server
         try:
@@ -1794,8 +1837,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             return 1
     sock_path = None if args.no_socket else args.socket
     try:
-        _serve_commands(pad, sock_path, quiet=args.quiet)
-    except OSError as exc:
+        _serve_commands(pad, sock_path, quiet=args.quiet, socket_group=socket_group)
+    except (OSError, RuntimeError) as exc:
         print("cannot bind control socket %s: %s" % (sock_path, exc), file=sys.stderr)
         return 1
     finally:

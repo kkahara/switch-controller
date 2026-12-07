@@ -220,7 +220,7 @@ class RootSocketTests(SclcCase):
     def test_sclc_enable_on_the_socket_requires_root_and_stdin_does_not(self) -> None:
         directory = tempfile.mkdtemp()
         path = os.path.join(directory, "procon.sock")
-        server = ControlServer(self.pad, path, peer_uid=lambda conn: 1000)
+        server = ControlServer(self.pad, path, group="", peer_uid=lambda conn: 1000)
         server.start()
         try:
             refused = self.socket_reply(path, "sclc-enable")
@@ -267,7 +267,8 @@ class InitStoreAndServiceTests(unittest.TestCase):
         text = Path(ROOT, "procon.service").read_text(encoding="utf-8")
         starts = [line.strip() for line in text.splitlines() if line.strip().startswith("ExecStart=")]
         self.assertEqual(len(starts), 1)
-        self.assertIn("--v1-listen 0.0.0.0:47800", starts[0])
+        self.assertIn("--v1-listen 127.0.0.1:47800", starts[0])
+        self.assertNotIn("--v1-allow-network", starts[0])
         self.assertNotIn("--v2-listen", starts[0])
         self.assertNotIn("--init-safety-store", text)
 

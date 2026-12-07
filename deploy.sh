@@ -40,7 +40,12 @@ ssh -T -- "$PI" "expected=$digest;"'
   f=~/.config/procon/v1-token
   if [ ! -s "$f" ]; then
     mkdir -p ~/.config/procon && chmod 700 ~/.config/procon
+    umask 077
     python3 -c "import secrets; print(secrets.token_hex(24))" > "$f"
+    chmod 600 "$f"
+  elif [ "$(($(stat -c %a "$f") % 100))" != 0 ]; then
+    echo "refusing: $f must be mode 0600 (group/other bits clear)" >&2
+    exit 1
   fi
   echo "Tested upload: $dir/candidate.tar (not installed or active)"
 ' < "$tmp/candidate.tar"

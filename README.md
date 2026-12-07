@@ -78,8 +78,10 @@ unbinding `g_cdc` drops any USB serial session.
 ## systemd daemon (normal operation)
 
 The installed `procon.service` runs from `/opt/procon/current` as root with the
-Unix socket `/run/procon.sock` (mode 0666) and protocol v1 on `0.0.0.0:47800`.
-Stopping it restores `g_cdc`.
+Unix socket `/run/procon.sock` (mode `0660`, group `procon`) and protocol v1 on
+`127.0.0.1:47800`. Remote clients should SSH-forward that port (or use an
+explicit `--v1-allow-network` drop-in only as a transitional exception; see
+`docs/S2_NETWORK.md`). Stopping the service restores `g_cdc`.
 
 ```bash
 sudo systemctl status procon.service --no-pager
@@ -114,8 +116,9 @@ pad.neutral()                 # also zeroes the synthetic IMU orientation
 print(pad.status())
 ```
 
-Socket permissions **0666** are intentional on this personal Pi until S2.
-Create a `procon` group later to tighten to mode `0660`.
+Create group `procon` and add accounts that may use the Unix socket before
+activating an S2 release (`groupadd` / `usermod -aG`). The v1 token file must
+be mode `0600`.
 
 ## Interactive / manual start
 

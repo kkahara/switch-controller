@@ -61,8 +61,10 @@ def successor_errors(root: Path) -> list[str]:
             errors.append("procon.service must contain exactly one ExecStart")
         else:
             start = exec_lines[0]
-            if "--v1-listen" not in start:
-                errors.append("ExecStart must listen on protocol v1")
+            if "--v1-listen 127.0.0.1:47800" not in start:
+                errors.append("ExecStart must bind protocol v1 to loopback only")
+            if "--v1-allow-network" in start:
+                errors.append("base unit must not set --v1-allow-network")
             if "--v2-listen" in start or "--init-safety-store" in start or "--enable-rearm" in start:
                 errors.append(
                     "ExecStart must not enable protocol v2, rearm, or initialize the store")

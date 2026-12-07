@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import collections
 import hmac
+import ipaddress
 import json
 import os
 import queue
 import socket
+import stat
 import threading
 import time
 import uuid
@@ -68,6 +70,13 @@ class ProtocolError(Exception):
 def read_token_file(path: Optional[str]) -> str:
     if not path:
         raise ValueError("--v1-token-file is required with --v1-listen")
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError("token path %s must be a regular file (not a symlink)" % path)
+    if st.st_mode & 0o077:
+        raise ValueError(
+            "token file %s must not be group- or world-accessible (mode %04o)"
+            % (path, stat.S_IMODE(st.st_mode)))
     with open(path, "r", encoding="utf-8") as fh:
         token = fh.read().strip()
     if len(token) < 16:
@@ -76,10 +85,25 @@ def read_token_file(path: Optional[str]) -> str:
 
 
 def parse_listen(text: str) -> Tuple[str, int]:
+    """Client-side HOST:PORT parse. Does not gate network exposure."""
     host, sep, port = text.rpartition(":")
     if not sep:
         return text, DEFAULT_PORT
     return host or "0.0.0.0", int(port)
+
+
+def parse_bind(value: str, allow_network: bool = False) -> Tuple[str, int]:
+    """Daemon bind: explicit IPv4:port; non-loopback needs --v1-allow-network."""
+    host, separator, port_text = value.rpartition(":")
+    if not separator or not host or not port_text.isdecimal():
+        raise ValueError("v1 bind requires an explicit IPv4 address and port")
+    address = ipaddress.IPv4Address(host)
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise ValueError("v1 port must be in 1..65535")
+    if not address.is_loopback and not allow_network:
+        raise ValueError("network binding requires --v1-allow-network")
+    return str(address), port
 
 
 def boot_id() -> Optional[str]:

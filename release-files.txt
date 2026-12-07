@@ -25,6 +25,7 @@ protocol/v1/fixtures/rotate_pitch.json
 protocol/v1/fixtures/tap.json
 tests/test_emergency_stop.py
 tests/test_lease.py
+tests/test_network_s2.py
 tests/test_ownership_latch.py
 tests/test_pi_protections.py
 tests/test_protocol_v1.py

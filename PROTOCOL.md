@@ -11,7 +11,10 @@ menus or navigation.
 
 ## Transport
 
-- TCP, default port **47800**. Server: `procon.py --v1-listen 0.0.0.0:47800 --v1-token-file PATH`.
+- TCP, default port **47800**. Server binds loopback by default:
+  `procon.py --v1-listen 127.0.0.1:47800 --v1-token-file PATH`.
+  Non-loopback binds require `--v1-allow-network` (cleartext; prefer an SSH
+  tunnel to loopback). The token file must be mode `0600`.
 - UTF-8 JSON, **one object per line** (`\n`). Lines over 8192 bytes close the connection.
 - Every message carries `"v": 1`.
 - The first client message must be `hello`. Anything else closes the connection.

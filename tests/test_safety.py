@@ -116,7 +116,7 @@ class OwnershipGateTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "procon.sock")
-            server = ControlServer(self.pad, path)
+            server = ControlServer(self.pad, path, group="")
             server.start()
             try:
                 with ProconClient(path, timeout=2) as client:

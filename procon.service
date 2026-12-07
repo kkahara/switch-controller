@@ -4,7 +4,7 @@ After=local-fs.target
 
 # Unbinds g_cdc, so Mac USB serial/ethernet will not appear while this runs.
 # Wi-Fi SSH stays available. Verified on a real Switch since tag baseline-working.
-# stdin is EOF under systemd; commands arrive on /run/procon.sock (mode 0666).
+# stdin is EOF under systemd; commands arrive on /run/procon.sock (mode 0660, group procon).
 
 [Service]
 Type=simple
@@ -14,7 +14,8 @@ WorkingDirectory=/opt/procon/current
 ExecStartPre=/opt/procon/current/add_procon_gadget.sh
 ExecStartPre=-/bin/rm -f /run/procon.sock
 # --quiet hides per-report traces; USB 80 04/80 05 and protocol v1 events are always logged.
-ExecStart=/usr/bin/python3 -EsBu /opt/procon/current/procon.py --quiet --socket /run/procon.sock --v1-listen 0.0.0.0:47800 --v1-token-file /home/s3-coaching/.config/procon/v1-token
+# v1 is loopback-only; use an SSH tunnel or an explicit drop-in network opt-in (see docs/S2_NETWORK.md).
+ExecStart=/usr/bin/python3 -EsBu /opt/procon/current/procon.py --quiet --socket /run/procon.sock --v1-listen 127.0.0.1:47800 --v1-token-file /home/s3-coaching/.config/procon/v1-token
 ExecStopPost=/opt/procon/current/add_procon_gadget.sh remove
 ExecStopPost=-/bin/rm -f /run/procon.sock
 Restart=on-failure
