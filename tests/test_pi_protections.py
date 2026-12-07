@@ -155,8 +155,15 @@ class SclcGateTests(SclcCase):
         box: dict = {}
 
         def tap() -> None:
-            _, result = sclc.command("tap", {"button": "a", "hold_ms": 1500})
-            box["result"] = result
+            began = procon.time.monotonic()
+            try:
+                _, result = sclc.command("tap", {"button": "a", "hold_ms": 1500})
+                box["result"] = result
+            except ConnectionError:
+                # sclc_stop closes the session; whether the interrupted
+                # command's reply is flushed first is a scheduling race.
+                box["closed"] = True
+            box["elapsed_ms"] = (procon.time.monotonic() - began) * 1000
 
         worker = threading.Thread(target=tap)
         worker.start()
@@ -165,7 +172,10 @@ class SclcGateTests(SclcCase):
         worker.join(2.0)
         self.assertFalse(worker.is_alive())
         self.assertTrue(status["neutralized"])
-        self.assertLess(box["result"]["held_ms"], 800)
+        self.assertTrue("result" in box or box.get("closed"))
+        self.assertLess(box["elapsed_ms"], 800)
+        if "result" in box:
+            self.assertLess(box["result"]["held_ms"], 800)
         self.assertEqual(self.pad.state_dict()["buttons"], [])
 
     def test_human_takeover_stops_sclc_and_sclc_cannot_displace_a_human(self) -> None:
@@ -270,7 +280,7 @@ class InitStoreAndServiceTests(unittest.TestCase):
             script = (root / "deploy.sh").read_text(encoding="utf-8").replace(
                 "python3 \"$ROOT/deploy_guard.py\"\n\n", "")
             (root / "deploy.sh").write_text(script, encoding="utf-8")
-            self.assertIn("deploy.sh must run deploy_guard.py before rsync", successor_errors(root))
+            self.assertIn("deploy.sh must run deploy_guard.py before upload", successor_errors(root))
             (root / "procon.py").write_text("lease_coordinator = LeaseCoordinator(\n", encoding="utf-8")
             self.assertTrue(any("procon.py is missing" in error for error in successor_errors(root)))
 

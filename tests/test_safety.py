@@ -318,8 +318,10 @@ def observed_pi_store(directory: str, marker: str = "valid") -> StopMarkerStore:
         store._publish_marker_locked()
     elif marker == "bad-checksum":
         store._publish_marker_locked()
-        text = store.marker_path.read_text(encoding="utf-8").replace("0", "1", 1)
-        store.marker_path.write_text(text, encoding="utf-8")
+        record = json.loads(store.marker_path.read_text(encoding="utf-8"))
+        digest = record["checksum"]
+        record["checksum"] = ("1" if digest[0] == "0" else "0") + digest[1:]
+        store.marker_path.write_text(json.dumps(record), encoding="utf-8")
     elif marker == "wrong-directory":
         other = StopMarkerStore(root / "other", store.marker_path)
         other._publish_marker_locked()

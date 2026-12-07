@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Refuse a deploy that would drop a protection present on the Pi.
 
-deploy.sh runs this before rsync. It does not connect to the Pi, restart a
+deploy.sh runs this before upload. It does not connect to the Pi, restart a
 service, or call initialize_store.
 """
 
@@ -52,7 +52,10 @@ def successor_errors(root: Path) -> list[str]:
     if not service.is_file():
         errors.append("procon.service is missing")
     else:
-        exec_lines = [line.strip() for line in service.read_text(encoding="utf-8").splitlines()
+        unit = service.read_text(encoding="utf-8")
+        if "/home/s3-coaching/switch-controller" in unit or "WorkingDirectory=/opt/procon/current\n" not in unit:
+            errors.append("service must run from the protected release, not the deploy checkout")
+        exec_lines = [line.strip() for line in unit.splitlines()
                       if line.strip().startswith("ExecStart=")]
         if len(exec_lines) != 1:
             errors.append("procon.service must contain exactly one ExecStart")
@@ -71,12 +74,12 @@ def successor_errors(root: Path) -> list[str]:
         if "initialize_store" in script or "--init-safety-store" in script:
             errors.append("deploy.sh must not initialize the live store")
         guard = script.find("deploy_guard.py")
-        copy = script.find("\nrsync ")
+        copy = script.find("\nssh ")
         approval = script.find('S2B_GATE_B_APPROVED:-}" != "yes"')
         if approval < 0 or copy < 0 or approval > copy:
-            errors.append("deploy.sh must require S2B_GATE_B_APPROVED before rsync")
+            errors.append("deploy.sh must require S2B_GATE_B_APPROVED before upload")
         if guard < 0 or copy < 0 or guard > copy:
-            errors.append("deploy.sh must run deploy_guard.py before rsync")
+            errors.append("deploy.sh must run deploy_guard.py before upload")
     return errors
 
 

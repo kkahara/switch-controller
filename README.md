@@ -38,7 +38,7 @@ Known hardware observations (from the baseline session):
 | `procon_send.py` | Command-line client (Unix socket or protocol v1) |
 | `add_procon_gadget.sh` | configfs: replace the boot `g_cdc` gadget with the HID-only Pro Controller gadget, and restore it |
 | `procon.service` | systemd unit (gadget setup, daemon, restore on stop) |
-| `deploy.sh` | rsync to the Pi, run the self-test and unit tests there, optionally install the service |
+| `deploy.sh`, `release.py`, `release-files.txt` | Upload and test an allowlisted candidate; separately stage and select root-owned releases |
 | `tests/` | Protocol and IMU tests; run without a Switch or `/dev/hidg0` |
 | `docs/` | Architecture notes |
 | `legacy/` | Historical, unsupported code (not deployed) |
@@ -48,16 +48,20 @@ hostname `SwitchController1` (LAN `192.168.0.252`), Wi-Fi SSH on the main LAN.
 
 ## Deploy
 
-From the Mac:
+Local checks (no Pi or Switch required):
 
 ```bash
-python3 -m unittest discover -s tests     # local; no Switch needed
-./deploy.sh                                # copy + tests on the Pi; daemon untouched
-./deploy.sh --install-service              # also install and restart procon.service (passwordless sudo)
+python3 procon.py --self-test
+python3 -m unittest discover -s tests
+python3 deploy_guard.py
 ```
 
-`deploy.sh` never deletes remote files and creates the protocol v1 token
-(`~/.config/procon/v1-token`) on first run.
+For an approved upload window, `S2B_GATE_B_APPROVED=yes ./deploy.sh` copies a
+candidate outside the live checkout, runs Pi-side regressions as the SSH user
+and creates the v1 token on first use. It never installs or restarts a service.
+Follow [S1: deployment, hardware checkpoints and rollback](docs/S1_DEPLOYMENT.md)
+for administrator staging and first migration. This replaces the old
+`--install-service` workflow. Until migration, existing Pi units are unchanged.
 
 Cabling: the Pi **USB** micro-USB port (next to mini-HDMI), a **data** cable,
 no OTG hub. Never the **PWR** socket for data.
@@ -73,7 +77,7 @@ unbinding `g_cdc` drops any USB serial session.
 
 ## systemd daemon (normal operation)
 
-`procon.service` runs the gadget script, then `procon.py` as root with the
+The installed `procon.service` runs from `/opt/procon/current` as root with the
 Unix socket `/run/procon.sock` (mode 0666) and protocol v1 on `0.0.0.0:47800`.
 Stopping it restores `g_cdc`.
 
@@ -110,19 +114,18 @@ pad.neutral()                 # also zeroes the synthetic IMU orientation
 print(pad.status())
 ```
 
-Socket permissions **0666** are intentional on this personal Pi. To tighten:
-create a `procon` group, change `SOCKET_MODE` in `procon.py` to `0o660`, and
-`chgrp` the socket.
+Socket permissions **0666** are intentional on this personal Pi until S2.
+Create a `procon` group later to tighten to mode `0660`.
 
 ## Interactive / manual start
 
 Stop the service first (`sudo systemctl stop procon.service`), then over Wi-Fi SSH:
 
 ```bash
-sudo ~/switch-controller/add_procon_gadget.sh
-sudo python3 ~/switch-controller/procon.py          # TTY commands + /run/procon.sock
+sudo /opt/procon/current/add_procon_gadget.sh
+sudo /usr/bin/python3 -EsB /opt/procon/current/procon.py  # TTY commands + /run/procon.sock
 # ... plug the Pi USB port into the Switch, test, then quit / Ctrl-C
-sudo ~/switch-controller/add_procon_gadget.sh remove
+sudo /opt/procon/current/add_procon_gadget.sh remove
 ```
 
 At startup `procon.py` rebinds the UDC, waits 0.5 s for enumeration, opens
@@ -135,8 +138,8 @@ before then can occupy the IN endpoint and drop a handshake reply.
 ```bash
 sudo systemctl stop procon.service
 python3 ~/switch-controller/procon.py --self-test
-sudo ~/switch-controller/add_procon_gadget.sh
-sudo python3 -u ~/switch-controller/procon.py --no-socket 2>&1 | tee ~/switch-controller/switch-init.log
+sudo /opt/procon/current/add_procon_gadget.sh
+sudo /usr/bin/python3 -EsBu /opt/procon/current/procon.py --no-socket 2>&1 | tee ~/switch-controller/switch-init.log
 ```
 
 Plug into the Switch only after `listening on /dev/hidg0`. A healthy
