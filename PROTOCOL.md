@@ -12,9 +12,10 @@ menus or navigation.
 ## Transport
 
 - TCP, default port **47800**. Server binds loopback by default:
-  `procon.py --v1-listen 127.0.0.1:47800 --v1-token-file PATH`.
+  `procon.py --v1-listen 127.0.0.1:47800 --v1-token-file HUMAN --v1-automation-token-file AUTO`.
   Non-loopback binds require `--v1-allow-network` (cleartext; prefer an SSH
-  tunnel to loopback). The token file must be mode `0600`.
+  tunnel to loopback). Both token files must be mode `0600`, non-empty, and
+  **distinct**. Missing, unreadable, empty, or identical secrets refuse startup.
 - UTF-8 JSON, **one object per line** (`\n`). Lines over 8192 bytes close the connection.
 - Every message carries `"v": 1`.
 - The first client message must be `hello`. Anything else closes the connection.
@@ -35,8 +36,20 @@ authoritative for its own observations.
 ```
 
 - `role`: `control` (default) may send every op; `observe` only `state` and `ping`.
+- `token` selects the session class. The human-control token opens a human
+  control session; the automation token opens an SCLC/automation control
+  session (still subject to the SCLC enable gate). Either token may open
+  `observe`. The `client` label is telemetry only and is **not** an
+  authorization signal.
 - Only **one control session** at a time. A second one is rejected `busy`
-  unless it sends `"takeover": true`, which closes the old session.
+  unless it sends `"takeover": true`, which closes the old session after
+  advancing the control epoch and rejecting that session's queued work.
+  Automation cannot displace a live human session even with `takeover`.
+- Commands are stamped with the control epoch at enqueue and re-checked under
+  the shared command lock immediately before execution. Ownership change,
+  disconnect, or takeover yields `rejected` with `error.code` `stale_session`
+  for work that is no longer authorized. Queue draining is cleanup only; it
+  does not replace that lock-time check.
 - Reply:
 
 ```json
@@ -96,7 +109,7 @@ For every command with a valid `id`, `v` and `type`, the server sends an
 |---|---|
 | `ok` | applied **and** seen in a 0x30 input report written to the Switch |
 | `not_streaming` | the Switch is not polling input (asleep, or USB stream stopped). Input ops are **not applied**; `neutral` is applied but not transmitted |
-| `rejected` | bad request; never executed. `error.code`: `bad_args`, `unknown_op`, `bad_version`, `bad_request`, `observe_only` |
+| `rejected` | bad request or no longer authorized; never applied. `error.code`: `bad_args`, `unknown_op`, `bad_version`, `bad_request`, `observe_only`, `stale_session`, `sclc_disabled` |
 | `expired` | waited longer than `max_queue_ms`; never executed |
 | `error` | executed but failed, e.g. `report_timeout` (no 0x30 report within 250 ms), `internal` |
 
